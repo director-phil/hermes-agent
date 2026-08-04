@@ -17,6 +17,8 @@ Optional env vars:
   HERMES_LANGFUSE_ENV         - environment tag (e.g. "production", "local")
   HERMES_LANGFUSE_RELEASE     - release/version tag
   HERMES_LANGFUSE_SAMPLE_RATE - sampling rate 0.0–1.0 (default: 1.0)
+  HERMES_LANGFUSE_CAPTURE_CONTENT - capture prompt/response bodies (default: false)
+  HERMES_LANGFUSE_CAPTURE_TOOL_IO - capture tool args/results (default: false)
   HERMES_LANGFUSE_MAX_CHARS   - max chars per field (default: 12000)
   HERMES_LANGFUSE_DEBUG       - set to "true" for verbose logging
 """
@@ -99,6 +101,14 @@ def _debug_enabled() -> bool:
 def _debug(message: str) -> None:
     if _debug_enabled():
         logger.info("Langfuse tracing: %s", message)
+
+
+def _capture_content_enabled() -> bool:
+    return _env_bool("HERMES_LANGFUSE_CAPTURE_CONTENT")
+
+
+def _capture_tool_io_enabled() -> bool:
+    return _env_bool("HERMES_LANGFUSE_CAPTURE_TOOL_IO")
 
 
 # Sentinel: "_get_langfuse() has tried and failed". Lets us short-circuit
@@ -422,6 +432,93 @@ def _normalize_payload(value: Any, *, tool_name: str = "", args: Any = None) -> 
     return value
 
 
+def _utf8_len(value: str) -> int:
+    return len(value.encode("utf-8", errors="replace"))
+
+
+def _payload_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return repr(value)
+
+
+def _payload_size(value: Any) -> dict[str, int]:
+    text = _payload_text(value)
+    return {
+        "char_count": len(text),
+        "byte_count": _utf8_len(text),
+    }
+
+
+def _omitted_payload(value: Any, *, kind: str) -> dict[str, Any]:
+    return {
+        "omitted": True,
+        "capture": "disabled",
+        "kind": kind,
+        **_payload_size(value),
+    }
+
+
+def _message_content_size(content: Any) -> dict[str, int]:
+    if isinstance(content, list):
+        total_chars = 0
+        total_bytes = 0
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}:
+                url = part.get("image_url", {}).get("url") if isinstance(part.get("image_url"), dict) else part.get("image_url")
+                if isinstance(url, str):
+                    total_chars += len(url)
+                    total_bytes += _utf8_len(url)
+                    continue
+            size = _payload_size(part)
+            total_chars += size["char_count"]
+            total_bytes += size["byte_count"]
+        return {"char_count": total_chars, "byte_count": total_bytes}
+    return _payload_size(content)
+
+
+def _content_io(content: Any, *, kind: str, capture: bool, parse_json_strings: bool = False) -> Any:
+    if capture:
+        return _safe_value(content, parse_json_strings=parse_json_strings)
+    return {
+        "omitted": True,
+        "capture": "disabled",
+        "kind": kind,
+        **_message_content_size(content),
+    }
+
+
+def _messages_metadata(messages: Any) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "message_count": len(messages) if isinstance(messages, list) else 0,
+        "roles": {},
+        "content_char_count": 0,
+        "content_byte_count": 0,
+        "tool_call_count": 0,
+    }
+    if not isinstance(messages, list):
+        return metadata
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "unknown")
+        metadata["roles"][role] = metadata["roles"].get(role, 0) + 1
+        size = _message_content_size(message.get("content"))
+        metadata["content_char_count"] += size["char_count"]
+        metadata["content_byte_count"] += size["byte_count"]
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            metadata["tool_call_count"] += len(tool_calls)
+    return metadata
+
+
 def _safe_value(value: Any, *, max_chars: Optional[int] = None, depth: int = 0,
                 parse_json_strings: bool = False) -> Any:
     max_chars = max_chars if max_chars is not None else int(_env("HERMES_LANGFUSE_MAX_CHARS", "12000") or "12000")
@@ -462,7 +559,11 @@ def _extract_last_user_message(messages: Any) -> Any:
         if isinstance(message, dict) and message.get("role") == "user":
             return {
                 "role": "user",
-                "content": _safe_value(message.get("content")),
+                "content": _content_io(
+                    message.get("content"),
+                    kind="message",
+                    capture=_capture_content_enabled(),
+                ),
             }
     return None
 
@@ -486,14 +587,18 @@ def _serialize_messages(messages: Any) -> list[dict[str, Any]]:
     if not isinstance(messages, list):
         return []
     serialized = []
+    capture_content = _capture_content_enabled()
+    capture_tool_io = _capture_tool_io_enabled()
     for message in messages[-12:]:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
         item = {
             "role": role,
-            "content": _safe_value(
+            "content": _content_io(
                 message.get("content"),
+                kind="tool_result" if role == "tool" else "message",
+                capture=capture_tool_io if role == "tool" else capture_content,
                 parse_json_strings=(role == "tool"),
             ),
         }
@@ -503,20 +608,50 @@ def _serialize_messages(messages: Any) -> list[dict[str, Any]]:
             if message.get("name"):
                 item["name"] = _safe_value(message.get("name"))
         if message.get("tool_calls"):
-            item["tool_calls"] = _safe_value(message.get("tool_calls"), parse_json_strings=True)
+            item["tool_calls"] = _safe_value(
+                message.get("tool_calls"),
+                parse_json_strings=capture_tool_io,
+            ) if capture_tool_io else _summarize_assistant_tool_calls(message.get("tool_calls"))
         serialized.append(item)
     return serialized
+
+
+def _summarize_assistant_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
+    if not isinstance(tool_calls, list):
+        return []
+    summarized = []
+    for tool_call in tool_calls:
+        if not isinstance(tool_call, dict):
+            continue
+        function = tool_call.get("function") if isinstance(tool_call.get("function"), dict) else {}
+        arguments = function.get("arguments")
+        summarized.append({
+            "id": tool_call.get("id"),
+            "type": tool_call.get("type") or "function",
+            "name": function.get("name"),
+            "arguments": _omitted_payload(arguments, kind="tool_arguments"),
+            "function": {
+                "name": function.get("name"),
+                "arguments": _omitted_payload(arguments, kind="tool_arguments"),
+            },
+        })
+    return summarized
 
 
 def _serialize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
     if not tool_calls:
         return []
     serialized = []
+    capture_tool_io = _capture_tool_io_enabled()
     for tool_call in tool_calls:
         fn = getattr(tool_call, "function", None)
         name = getattr(fn, "name", None) if fn else None
         arguments = getattr(fn, "arguments", None) if fn else None
-        safe_arguments = _safe_value(arguments, parse_json_strings=False)
+        safe_arguments = (
+            _safe_value(arguments, parse_json_strings=False)
+            if capture_tool_io
+            else _omitted_payload(arguments, kind="tool_arguments")
+        )
         serialized.append({
             "id": getattr(tool_call, "id", None),
             "type": getattr(tool_call, "type", None) or "function",
@@ -532,10 +667,113 @@ def _serialize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
 
 def _serialize_assistant_message(message: Any) -> dict[str, Any]:
     return {
-        "content": _safe_value(getattr(message, "content", None)),
-        "reasoning": _safe_value(getattr(message, "reasoning", None)),
+        "content": _content_io(
+            getattr(message, "content", None),
+            kind="assistant_response",
+            capture=_capture_content_enabled(),
+        ),
+        "reasoning": _content_io(
+            getattr(message, "reasoning", None),
+            kind="assistant_reasoning",
+            capture=_capture_content_enabled(),
+        ),
         "tool_calls": _serialize_tool_calls(getattr(message, "tool_calls", None)),
     }
+
+
+def _assistant_output_from_summary(*, assistant_content_chars: int, assistant_tool_call_count: int) -> dict[str, Any]:
+    return {
+        "content": {
+            "omitted": True,
+            "capture": "disabled",
+            "kind": "assistant_response",
+            "char_count": int(assistant_content_chars or 0),
+            "byte_count": int(assistant_content_chars or 0),
+        },
+        "reasoning": {
+            "omitted": True,
+            "capture": "disabled",
+            "kind": "assistant_reasoning",
+            "char_count": 0,
+            "byte_count": 0,
+        },
+        "tool_calls": [{"id": f"tc_{i}", "arguments": _omitted_payload(None, kind="tool_arguments")}
+                       for i in range(assistant_tool_call_count)] if assistant_tool_call_count else [],
+    }
+
+
+def _generation_metadata(
+    *,
+    provider: str = "",
+    platform: str = "",
+    api_mode: str = "",
+    messages: Any = None,
+    tool_count: int = 0,
+    api_duration: float = 0.0,
+    finish_reason: str = "",
+    request_char_count: int = 0,
+    approx_input_tokens: int = 0,
+    message_count: int = 0,
+    retry_count: Any = None,
+    max_retries: Any = None,
+) -> dict[str, Any]:
+    metadata: Dict[str, Any] = {
+        "provider": provider,
+        "platform": platform,
+        "api_mode": api_mode,
+        "tool_call_count": tool_count,
+        "capture_content": _capture_content_enabled(),
+        "capture_tool_io": _capture_tool_io_enabled(),
+    }
+    if messages is not None:
+        metadata["request"] = _messages_metadata(messages)
+    if request_char_count:
+        metadata["request_char_count"] = request_char_count
+    if approx_input_tokens:
+        metadata["approx_input_tokens"] = approx_input_tokens
+    if message_count:
+        metadata["message_count"] = message_count
+    if api_duration and api_duration > 0:
+        metadata["api_duration_s"] = round(api_duration, 3)
+    if finish_reason:
+        metadata["finish_reason"] = finish_reason
+    if retry_count is not None:
+        metadata["retry_count"] = retry_count
+    if max_retries is not None:
+        metadata["max_retries"] = max_retries
+    return metadata
+
+
+def _error_category(error_type: str = "") -> str:
+    normalized = (error_type or "").strip().lower()
+    if not normalized:
+        return "unknown"
+    if normalized.startswith("tool_"):
+        return "tool"
+    if normalized.startswith("plugin_"):
+        return "plugin"
+    return "runtime"
+
+
+def _error_metadata(error_type: str = "", error_message: str = "") -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    if error_type:
+        metadata["type"] = error_type
+    metadata["category"] = _error_category(error_type)
+    if error_message:
+        size = _payload_size(error_message)
+        metadata["message_char_count"] = size["char_count"]
+        metadata["message_byte_count"] = size["byte_count"]
+    return metadata
+
+
+def _output_has_content(output: Any) -> bool:
+    if not isinstance(output, dict):
+        return bool(output)
+    content = output.get("content")
+    if isinstance(content, dict) and content.get("omitted") is True:
+        return bool(content.get("char_count"))
+    return bool(content)
 
 
 def _usage_and_cost(response: Any, *, provider: str, api_mode: str, model: str, base_url: str) -> tuple[dict[str, int], dict[str, float]]:
@@ -600,20 +838,44 @@ def _usage_and_cost(response: Any, *, provider: str, api_mode: str, model: str, 
     return usage_details, cost_details
 
 
+def _trace_id_seed(*, task_key: str, task_id: str, session_id: str,
+                   turn_id: str = "", api_request_id: str = "") -> str:
+    if turn_id or api_request_id:
+        parts = [task_key]
+        if turn_id:
+            parts.append(f"turn:{turn_id}")
+        if api_request_id:
+            parts.append(f"api:{api_request_id}")
+        return "::".join(parts)
+    return f"{session_id or 'sessionless'}::{task_id or task_key}"
+
+
 def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform: str, provider: str, model: str,
                       api_mode: str, messages: Any, client: Langfuse,
                       turn_id: str = "", api_request_id: str = "") -> TraceState:
-    trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{task_id or task_key}")
+    trace_id = client.create_trace_id(seed=_trace_id_seed(
+        task_key=task_key,
+        task_id=task_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        api_request_id=api_request_id,
+    ))
     trace_input = _extract_last_user_message(messages)
     metadata = {
         "source": "hermes",
         "task_id": task_id,
+        "session_id": session_id,
         "turn_id": turn_id,
         "api_request_id": api_request_id,
         "platform": platform,
         "provider": provider,
         "model": model,
         "api_mode": api_mode,
+        "environment": _env("HERMES_LANGFUSE_ENV") or _env("LANGFUSE_ENV"),
+        "release": _env("HERMES_LANGFUSE_RELEASE") or _env("LANGFUSE_RELEASE"),
+        "capture_content": _capture_content_enabled(),
+        "capture_tool_io": _capture_tool_io_enabled(),
+        "request": _messages_metadata(messages),
     }
 
     # session_id must be passed in trace_context for Langfuse session grouping.
@@ -894,12 +1156,16 @@ def on_pre_llm_request(
             name=f"LLM call {api_call_count}",
             as_type="generation",
             input_value=_serialize_messages(input_messages),
-            metadata={
-                "provider": provider,
-                "platform": platform,
-                "api_mode": api_mode,
-                "base_url": base_url,
-            },
+            metadata=_generation_metadata(
+                provider=provider,
+                platform=platform,
+                api_mode=api_mode,
+                messages=input_messages,
+                request_char_count=request_char_count,
+                approx_input_tokens=approx_input_tokens,
+                message_count=message_count,
+                tool_count=tool_count,
+            ),
             model=model,
             model_parameters={"api_mode": api_mode, "provider": provider},
         )
@@ -938,14 +1204,21 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
         output = _serialize_assistant_message(assistant_message)
     elif assistant_response is not None:
         # post_llm_call passes assistant_response as a plain string
-        output = {"content": _safe_value(assistant_response), "reasoning": None, "tool_calls": []}
+        output = {
+            "content": _content_io(
+                assistant_response,
+                kind="assistant_response",
+                capture=_capture_content_enabled(),
+            ),
+            "reasoning": None,
+            "tool_calls": [],
+        }
     else:
         # post_api_request path — reconstruct from summary kwargs
-        output = {
-            "content": f"[{assistant_content_chars} chars]" if assistant_content_chars else None,
-            "reasoning": None,
-            "tool_calls": [{"id": f"tc_{i}"} for i in range(assistant_tool_call_count)] if assistant_tool_call_count else [],
-        }
+        output = _assistant_output_from_summary(
+            assistant_content_chars=assistant_content_chars,
+            assistant_tool_call_count=assistant_tool_call_count,
+        )
 
     if output.get("tool_calls"):
         state.turn_tool_calls.extend(output["tool_calls"])
@@ -1020,11 +1293,13 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
         usage_details, cost_details = {}, {}
 
     tool_count = len(output.get("tool_calls", [])) or assistant_tool_call_count
-    gen_metadata: Dict[str, Any] = {"tool_call_count": tool_count}
-    if api_duration and api_duration > 0:
-        gen_metadata["api_duration_s"] = round(api_duration, 3)
-    if finish_reason:
-        gen_metadata["finish_reason"] = finish_reason
+    gen_metadata = _generation_metadata(
+        provider=provider,
+        api_mode=api_mode,
+        tool_count=tool_count,
+        api_duration=api_duration,
+        finish_reason=finish_reason,
+    )
     _end_observation(
         generation,
         output=output,
@@ -1034,7 +1309,7 @@ def on_post_llm_call(*, task_id: str = "", session_id: str = "", provider: str =
     )
 
     has_tools = _assistant_has_tool_calls(assistant_message) if assistant_message else (assistant_tool_call_count > 0)
-    has_content = bool(output.get("content"))
+    has_content = _output_has_content(output)
     if not has_tools and has_content:
         _finish_trace(task_key, output=output)
 
@@ -1062,8 +1337,17 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
             client=client,
             name=f"Tool: {tool_name}",
             as_type="tool",
-            input_value=_safe_value(args),
-            metadata={"tool_name": tool_name, "tool_call_id": tool_call_id},
+            input_value=(
+                _safe_value(args, parse_json_strings=True)
+                if _capture_tool_io_enabled()
+                else _omitted_payload(args, kind="tool_arguments")
+            ),
+            metadata={
+                "tool_name": tool_name,
+                "tool_call_id": tool_call_id,
+                "capture_tool_io": _capture_tool_io_enabled(),
+                "args": _payload_size(args),
+            },
         )
         if tool_call_id:
             state.tools[tool_call_id] = observation
@@ -1073,7 +1357,10 @@ def on_pre_tool_call(*, tool_name: str = "", args: Any = None, task_id: str = ""
 
 def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = None,
                       task_id: str = "", session_id: str = "", tool_call_id: str = "",
-                      turn_id: str = "", api_request_id: str = "", **_: Any) -> None:
+                      turn_id: str = "", api_request_id: str = "",
+                      duration_ms: int = 0, status: str = "", error_type: str = "",
+                      error_message: str = "", retry_count: Any = None,
+                      **_: Any) -> None:
     task_key = _trace_key(
         task_id,
         session_id,
@@ -1103,7 +1390,11 @@ def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = No
     else:
         result_value = result
     result_value = _normalize_payload(result_value, tool_name=tool_name, args=args)
-    safe_result_value = _safe_value(result_value, parse_json_strings=True)
+    safe_result_value = (
+        _safe_value(result_value, parse_json_strings=True)
+        if _capture_tool_io_enabled()
+        else _omitted_payload(result_value, kind="tool_result")
+    )
 
     # Backfill so the generation's tool_call record carries the result alongside arguments.
     if tool_call_id:
@@ -1121,7 +1412,17 @@ def on_post_tool_call(*, tool_name: str = "", args: Any = None, result: Any = No
     _end_observation(
         observation,
         output=safe_result_value,
-        metadata={"tool_name": tool_name, "args": _safe_value(args, parse_json_strings=True)},
+        metadata={
+            "tool_name": tool_name,
+            "tool_call_id": tool_call_id,
+            "status": status,
+            "duration_ms": duration_ms,
+            "error": _error_metadata(error_type, error_message),
+            "retry_count": retry_count,
+            "capture_tool_io": _capture_tool_io_enabled(),
+            "args": _payload_size(args),
+            "result": _payload_size(result_value),
+        },
     )
 
 

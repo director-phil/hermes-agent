@@ -29,6 +29,55 @@ HERMES_LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or your self-hosted URL
 Without the SDK or credentials the hooks no-op silently — the plugin fails
 open.
 
+## Privacy defaults
+
+Langfuse tracing is metadata-only by default:
+
+```bash
+HERMES_LANGFUSE_CAPTURE_CONTENT=false
+HERMES_LANGFUSE_CAPTURE_TOOL_IO=false
+```
+
+With those defaults, the plugin sends identifiers and operational metadata
+only: session/turn/task IDs, model/provider, latency, token/cost usage, tool
+name/status/duration, payload character/byte counts, errors/retries, and
+environment/release tags. It does not send system prompts, user or assistant
+message bodies, prompt/response bodies, tool schemas, tool arguments, tool
+results, file/vault contents, or secrets.
+
+Full content capture requires explicit opt-in:
+
+```bash
+HERMES_LANGFUSE_CAPTURE_CONTENT=true   # prompt and model response bodies
+HERMES_LANGFUSE_CAPTURE_TOOL_IO=true   # tool arguments and tool results
+```
+
+Existing truncation and data-URI redaction still apply when capture is enabled.
+Use full capture only with synthetic or otherwise approved data.
+
+## Isolated pilot profile
+
+For a local metadata-only pilot, use a disposable profile and a clean
+allowlisted environment so ambient shell credentials do not leak into Hermes:
+
+```bash
+env -i \
+  HOME="$HOME" \
+  PATH="$PATH" \
+  HERMES_PROFILE=langfuse-pilot \
+  HERMES_LANGFUSE_PUBLIC_KEY=pk-lf-example \
+  HERMES_LANGFUSE_SECRET_KEY=sk-lf-example \
+  HERMES_LANGFUSE_BASE_URL=http://localhost:3000 \
+  HERMES_LANGFUSE_ENV=local-pilot \
+  HERMES_LANGFUSE_RELEASE=metadata-only \
+  HERMES_LANGFUSE_CAPTURE_CONTENT=false \
+  HERMES_LANGFUSE_CAPTURE_TOOL_IO=false \
+  hermes chat -q "synthetic observability smoke test"
+```
+
+Replace the example keys with credentials for the pilot project only. Do not
+reuse the default profile for privacy testing.
+
 ## Verify
 
 ```bash

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,80 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "observability" / "langfuse"
+
+
+SENSITIVE_STRINGS = (
+    "SYSTEM_PROMPT_SECRET_DO_NOT_EXPORT",
+    "USER_BODY_SECRET_DO_NOT_EXPORT",
+    "ASSISTANT_BODY_SECRET_DO_NOT_EXPORT",
+    "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT",
+    "TOOL_RESULT_SECRET_DO_NOT_EXPORT",
+    "FILE_BODY_SECRET_DO_NOT_EXPORT",
+    "VAULT_CONTENT_SECRET_DO_NOT_EXPORT",
+    "ERROR_MESSAGE_SECRET_DO_NOT_EXPORT",
+    "TOOL_ERROR_MESSAGE_SECRET_DO_NOT_EXPORT",
+    "BASE_URL_USER_SECRET_DO_NOT_EXPORT",
+    "BASE_URL_PASSWORD_SECRET_DO_NOT_EXPORT",
+    "BASE_URL_PATH_SECRET_DO_NOT_EXPORT",
+    "BASE_URL_QUERY_SECRET_DO_NOT_EXPORT",
+    "BASE_URL_FRAGMENT_SECRET_DO_NOT_EXPORT",
+)
+
+
+def _fresh_langfuse_plugin():
+    mod_name = "plugins.observability.langfuse"
+    sys.modules.pop(mod_name, None)
+    return importlib.import_module(mod_name)
+
+
+def _json_payloads(records):
+    return json.dumps(records, sort_keys=True, ensure_ascii=False, default=repr)
+
+
+class _RecordingObservation:
+    def __init__(self, records, kind):
+        self.records = records
+        self.kind = kind
+
+    def update(self, **kwargs):
+        self.records.append((self.kind, "update", kwargs))
+
+    def end(self, **kwargs):
+        self.records.append((self.kind, "end", kwargs))
+
+    def set_trace_io(self, **kwargs):
+        self.records.append((self.kind, "set_trace_io", kwargs))
+
+    def start_observation(self, **kwargs):
+        self.records.append(("child", "start", kwargs))
+        return _RecordingObservation(self.records, "child")
+
+
+class _RecordingRootContext:
+    def __init__(self, records):
+        self.records = records
+        self.root = _RecordingObservation(records, "root")
+
+    def __enter__(self):
+        return self.root
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _RecordingClient:
+    def __init__(self):
+        self.records = []
+
+    def create_trace_id(self, seed=None):
+        return f"trace::{seed}"
+
+    def start_as_current_observation(self, **kwargs):
+        self.records.append(("root", "start", kwargs))
+        return _RecordingRootContext(self.records)
+
+    def flush(self):
+        self.records.append(("client", "flush", {}))
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +263,8 @@ class TestPayloadSanitization:
             "length": len(payload),
         }
 
-    def test_serialize_messages_redacts_data_uri_parts(self):
+    def test_serialize_messages_redacts_data_uri_parts_when_content_capture_enabled(self, monkeypatch):
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_CONTENT", "true")
         sys.modules.pop("plugins.observability.langfuse", None)
         import importlib
         mod = importlib.import_module("plugins.observability.langfuse")
@@ -203,6 +280,217 @@ class TestPayloadSanitization:
             "omitted": True,
             "length": len(payload),
         }
+
+
+class TestMetadataOnlyPrivacyControls:
+    def _run_sensitive_turn(self, mod, client, *, base_url="https://langfuse.invalid"):
+        mod._TRACE_STATE.clear()
+        mod._get_langfuse = lambda: client
+        task_id = "goal-260804"
+        session_id = "session-privacy"
+        turn_id = "turn-privacy"
+        api_request_id = "api-privacy-1"
+        tool_call = SimpleNamespace(
+            id="tool-call-1",
+            type="function",
+            function=SimpleNamespace(
+                name="read_file",
+                arguments='{"path": "/private/vault.md", "query": "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT"}',
+            ),
+        )
+
+        messages = [
+            {"role": "system", "content": "SYSTEM_PROMPT_SECRET_DO_NOT_EXPORT"},
+            {"role": "user", "content": "USER_BODY_SECRET_DO_NOT_EXPORT"},
+            {
+                "role": "assistant",
+                "content": "ASSISTANT_BODY_SECRET_DO_NOT_EXPORT",
+                "tool_calls": [{
+                    "id": "tool-call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path": "/private/vault.md", "query": "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT"}',
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "name": "read_file",
+                "tool_call_id": "tool-call-1",
+                "content": "TOOL_RESULT_SECRET_DO_NOT_EXPORT",
+            },
+        ]
+
+        mod.on_pre_llm_request(
+            task_id=task_id,
+            session_id=session_id,
+            platform="cli",
+            model="test-model",
+            provider="test-provider",
+            base_url=base_url,
+            api_mode="chat",
+            api_call_count=1,
+            request_messages=messages,
+            message_count=len(messages),
+            tool_count=1,
+            request_char_count=sum(len(str(m.get("content", ""))) for m in messages),
+            approx_input_tokens=123,
+            turn_id=turn_id,
+            api_request_id=api_request_id,
+        )
+        mod.on_post_llm_call(
+            task_id=task_id,
+            session_id=session_id,
+            provider="test-provider",
+            api_mode="chat",
+            model="test-model",
+            api_call_count=1,
+            assistant_message=SimpleNamespace(
+                content="ASSISTANT_BODY_SECRET_DO_NOT_EXPORT",
+                reasoning="VAULT_CONTENT_SECRET_DO_NOT_EXPORT",
+                tool_calls=[tool_call],
+            ),
+            api_duration=0.25,
+            finish_reason="tool_calls",
+            usage={"input_tokens": 123, "output_tokens": 45},
+            turn_id=turn_id,
+            api_request_id=api_request_id,
+        )
+        mod.on_pre_tool_call(
+            tool_name="read_file",
+            args={"path": "/private/vault.md", "query": "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT"},
+            task_id=task_id,
+            session_id=session_id,
+            tool_call_id="tool-call-1",
+            turn_id=turn_id,
+            api_request_id=api_request_id,
+        )
+        mod.on_post_tool_call(
+            tool_name="read_file",
+            args={"path": "/private/vault.md", "query": "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT"},
+            result={
+                "content": "1|FILE_BODY_SECRET_DO_NOT_EXPORT\n2|VAULT_CONTENT_SECRET_DO_NOT_EXPORT",
+                "total_lines": 2,
+                "file_size": 99,
+                "is_binary": False,
+                "is_image": False,
+                "note": "TOOL_RESULT_SECRET_DO_NOT_EXPORT",
+            },
+            task_id=task_id,
+            session_id=session_id,
+            tool_call_id="tool-call-1",
+            turn_id=turn_id,
+            api_request_id=api_request_id,
+            duration_ms=37,
+            status="error",
+            error_type="tool_error",
+            error_message=(
+                "ERROR_MESSAGE_SECRET_DO_NOT_EXPORT "
+                "TOOL_ERROR_MESSAGE_SECRET_DO_NOT_EXPORT"
+            ),
+            retry_count=2,
+        )
+        mod._finish_trace(
+            mod._trace_key(task_id, session_id, turn_id=turn_id, api_request_id=api_request_id),
+            output={"content": mod._content_io("ASSISTANT_BODY_SECRET_DO_NOT_EXPORT", kind="assistant_response", capture=False)},
+        )
+
+    def test_capture_flags_default_false(self, monkeypatch):
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_CONTENT", raising=False)
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", raising=False)
+        mod = _fresh_langfuse_plugin()
+
+        assert mod._capture_content_enabled() is False
+        assert mod._capture_tool_io_enabled() is False
+
+    def test_metadata_only_mode_emits_no_private_bodies(self, monkeypatch):
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_CONTENT", raising=False)
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", raising=False)
+        mod = _fresh_langfuse_plugin()
+        client = _RecordingClient()
+
+        self._run_sensitive_turn(mod, client)
+        payload = _json_payloads(client.records)
+
+        for secret in SENSITIVE_STRINGS:
+            assert secret not in payload
+
+        assert '"capture_content": false' in payload
+        assert '"capture_tool_io": false' in payload
+        assert '"model": "test-model"' in payload
+        assert '"provider": "test-provider"' in payload
+        assert '"session_id": "session-privacy"' in payload
+        assert '"turn_id": "turn-privacy"' in payload
+        assert '"duration_ms": 37' in payload
+        assert '"status": "error"' in payload
+        assert '"retry_count": 2' in payload
+        assert '"char_count"' in payload
+        assert '"byte_count"' in payload
+        assert '"usage_details": {"input": 123, "output": 45}' in payload
+
+    def test_generation_metadata_never_emits_raw_base_url(self, monkeypatch):
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_CONTENT", raising=False)
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", raising=False)
+        mod = _fresh_langfuse_plugin()
+        client = _RecordingClient()
+
+        secret_base_url = (
+            "https://BASE_URL_USER_SECRET_DO_NOT_EXPORT:"
+            "BASE_URL_PASSWORD_SECRET_DO_NOT_EXPORT@tenant.example.invalid/"
+            "private/BASE_URL_PATH_SECRET_DO_NOT_EXPORT/v1"
+            "?api_key=BASE_URL_QUERY_SECRET_DO_NOT_EXPORT"
+            "#BASE_URL_FRAGMENT_SECRET_DO_NOT_EXPORT"
+        )
+        self._run_sensitive_turn(mod, client, base_url=secret_base_url)
+        payload = _json_payloads(client.records)
+
+        for secret in (
+            "BASE_URL_USER_SECRET_DO_NOT_EXPORT",
+            "BASE_URL_PASSWORD_SECRET_DO_NOT_EXPORT",
+            "BASE_URL_PATH_SECRET_DO_NOT_EXPORT",
+            "BASE_URL_QUERY_SECRET_DO_NOT_EXPORT",
+            "BASE_URL_FRAGMENT_SECRET_DO_NOT_EXPORT",
+        ):
+            assert secret not in payload
+        assert '"base_url"' not in payload
+
+    def test_content_opt_in_does_not_capture_tool_io(self, monkeypatch):
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_CONTENT", "true")
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", raising=False)
+        mod = _fresh_langfuse_plugin()
+        client = _RecordingClient()
+
+        self._run_sensitive_turn(mod, client)
+        payload = _json_payloads(client.records)
+
+        assert "USER_BODY_SECRET_DO_NOT_EXPORT" in payload
+        assert "ASSISTANT_BODY_SECRET_DO_NOT_EXPORT" in payload
+        assert "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT" not in payload
+        assert "TOOL_RESULT_SECRET_DO_NOT_EXPORT" not in payload
+        assert "FILE_BODY_SECRET_DO_NOT_EXPORT" not in payload
+        assert "VAULT_CONTENT_SECRET_DO_NOT_EXPORT" in payload
+
+    def test_tool_io_opt_in_does_not_capture_prompt_content(self, monkeypatch):
+        monkeypatch.delenv("HERMES_LANGFUSE_CAPTURE_CONTENT", raising=False)
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", "true")
+        mod = _fresh_langfuse_plugin()
+        client = _RecordingClient()
+
+        self._run_sensitive_turn(mod, client)
+        payload = _json_payloads(client.records)
+
+        assert "SYSTEM_PROMPT_SECRET_DO_NOT_EXPORT" not in payload
+        assert "USER_BODY_SECRET_DO_NOT_EXPORT" not in payload
+        assert "ASSISTANT_BODY_SECRET_DO_NOT_EXPORT" not in payload
+        assert "TOOL_ARGUMENT_SECRET_DO_NOT_EXPORT" in payload
+        assert "TOOL_RESULT_SECRET_DO_NOT_EXPORT" in payload
+        assert "FILE_BODY_SECRET_DO_NOT_EXPORT" in payload
+        assert "ERROR_MESSAGE_SECRET_DO_NOT_EXPORT" not in payload
+        assert "TOOL_ERROR_MESSAGE_SECRET_DO_NOT_EXPORT" not in payload
+        assert '"category": "tool"' in payload
+        assert '"message_char_count": 74' in payload
+        assert '"message_byte_count": 74' in payload
 
 
 class TestTraceScopeKey:
@@ -353,6 +641,7 @@ class TestTurnTraceIsolation:
         # Each turn opened its OWN root trace.  On the pre-fix code the second
         # turn reused turn 1's lingering state and only one trace was opened.
         assert len(started) == 2
+        assert started[0] != started[1]
 
         # Turn 2 finalized and was popped by _finish_trace; only turn 1's
         # (non-finalizing) state lingers.  Assert the surviving key is turn 1's
@@ -714,6 +1003,7 @@ class TestRequestMessageCoercion:
 
 class TestToolCallOutputBackfill:
     def test_post_tool_call_backfills_matching_turn_tool_call_output(self, monkeypatch):
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", "true")
         sys.modules.pop("plugins.observability.langfuse", None)
         mod = importlib.import_module("plugins.observability.langfuse")
 
@@ -759,7 +1049,8 @@ class TestToolCallOutputBackfill:
             "results": [{"url": "https://example.com", "content": "Example Domain"}]
         }
 
-    def test_serialize_messages_keeps_tool_name_and_call_id(self):
+    def test_serialize_messages_keeps_tool_name_and_call_id(self, monkeypatch):
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", "true")
         sys.modules.pop("plugins.observability.langfuse", None)
         mod = importlib.import_module("plugins.observability.langfuse")
 
@@ -810,6 +1101,7 @@ class TestToolObservationKeying:
         return importlib.import_module("plugins.observability.langfuse")
 
     def test_empty_tool_call_id_single_tool_sets_output(self, monkeypatch):
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", "true")
         mod = self._make_mod()
         obs = object()
         state = mod.TraceState(trace_id="t", root_ctx=None, root_span=None)
@@ -923,6 +1215,7 @@ class TestToolObservationKeying:
 
     def test_explicit_tool_call_id_uses_tools_dict(self, monkeypatch):
         """When tool_call_id is present, pending_tools_by_name is not touched."""
+        monkeypatch.setenv("HERMES_LANGFUSE_CAPTURE_TOOL_IO", "true")
         mod = self._make_mod()
         obs = object()
         state = mod.TraceState(trace_id="t", root_ctx=None, root_span=None)
