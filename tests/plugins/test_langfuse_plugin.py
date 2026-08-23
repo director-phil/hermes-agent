@@ -216,6 +216,55 @@ class TestTraceScopeKey:
         assert "turn:turn-b" in key_b
 
 
+class TestMissionControlCorrelationMetadata:
+    def _fresh_plugin(self):
+        mod_name = "plugins.observability.langfuse"
+        sys.modules.pop(mod_name, None)
+        return importlib.import_module(mod_name)
+
+    def test_session_scoped_operation_without_business_task(self):
+        plugin = self._fresh_plugin()
+        assert plugin._correlation_metadata(
+            task_id="",
+            session_id="sess_123",
+            platform="desktop",
+            turn_id="turn_1",
+            api_request_id="req_1",
+        ) == {
+            "operation_id": "op:sess_123",
+            "goal_id": "session:sess_123",
+            "run_id": "sess_123",
+            "stage_id": "turn_1",
+        }
+
+    def test_business_task_is_goal_but_session_remains_operation_and_run(self):
+        plugin = self._fresh_plugin()
+        assert plugin._correlation_metadata(
+            task_id="task_77",
+            session_id="sess_123",
+            platform="cli",
+            turn_id="",
+            api_request_id="",
+        ) == {
+            "operation_id": "op:sess_123",
+            "goal_id": "task_77",
+            "run_id": "sess_123",
+            "stage_id": "cli",
+        }
+
+    def test_ids_are_bounded_and_safe(self):
+        plugin = self._fresh_plugin()
+        metadata = plugin._correlation_metadata(
+            task_id="task / unsafe " + ("x" * 200),
+            session_id="session / unsafe " + ("y" * 200),
+            platform="desktop app",
+            turn_id="turn / unsafe",
+            api_request_id="",
+        )
+        allowed = plugin._CORRELATION_ID_RE
+        assert all(1 <= len(value) <= 128 and allowed.fullmatch(value) for value in metadata.values())
+
+
 # ---------------------------------------------------------------------------
 # End-to-end collision regression: two turns of ONE gateway session must not
 # share trace state.  The helper-level tests above prove _trace_key returns
@@ -1245,6 +1294,10 @@ class TestCaptureModes:
             client=_Client(),
         )
         assert seen["metadata"]["capture_mode"] == "metadata"
+        assert seen["metadata"]["operation_id"] == "op:s"
+        assert seen["metadata"]["goal_id"] == "t"
+        assert seen["metadata"]["run_id"] == "s"
+        assert seen["metadata"]["stage_id"] == "cli"
         assert state is not None
 
 
