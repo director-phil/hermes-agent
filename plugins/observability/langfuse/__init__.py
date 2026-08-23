@@ -49,6 +49,7 @@ class TraceState:
     trace_id: str
     root_ctx: Any
     root_span: Any
+    correlation: Dict[str, str] = field(default_factory=dict)
     generations: Dict[str, Any] = field(default_factory=dict)
     tools: Dict[str, Any] = field(default_factory=dict)
     pending_tools_by_name: Dict[str, list] = field(default_factory=dict)
@@ -399,6 +400,50 @@ def _trace_key(
     if task_id:
         return task_id
     return _scope_prefix(task_id, session_id)
+
+
+_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def _correlation_id(value: Any, *, fallback: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        text = fallback
+    text = re.sub(r"[^A-Za-z0-9._:-]+", "_", text)
+    if not text or not text[0].isalnum():
+        text = f"id_{text}"
+    return text[:128]
+
+
+def _correlation_metadata(
+    *,
+    task_id: str = "",
+    session_id: str = "",
+    platform: str = "",
+    turn_id: str = "",
+    api_request_id: str = "",
+) -> Dict[str, str]:
+    """Return deterministic, content-free Mission Control correlation IDs."""
+    session_scope = _correlation_id(
+        session_id or task_id or turn_id or api_request_id,
+        fallback="sessionless",
+    )
+    task_scope = str(task_id or "").strip()
+    goal_scope = (
+        _correlation_id(task_scope, fallback=f"session:{session_scope}")
+        if task_scope and task_scope not in {"default", "main"}
+        else _correlation_id(f"session:{session_scope}", fallback="session:sessionless")
+    )
+    stage_scope = _correlation_id(
+        turn_id or api_request_id or platform,
+        fallback="session",
+    )
+    return {
+        "operation_id": _correlation_id(f"op:{session_scope}", fallback="op:sessionless"),
+        "goal_id": goal_scope,
+        "run_id": session_scope,
+        "stage_id": stage_scope,
+    }
 
 
 def _state_for_turn(turn_id: str) -> Optional[str]:
@@ -885,8 +930,16 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
                       turn_id: str = "", api_request_id: str = "") -> TraceState:
     trace_id = client.create_trace_id(seed=f"{session_id or 'sessionless'}::{task_id or task_key}")
     trace_input = _extract_last_user_message(messages)
+    correlation = _correlation_metadata(
+        task_id=task_id,
+        session_id=session_id,
+        platform=platform,
+        turn_id=turn_id,
+        api_request_id=api_request_id,
+    )
     metadata = {
         "source": "hermes",
+        **correlation,
         "task_id": task_id,
         "turn_id": turn_id,
         "api_request_id": api_request_id,
@@ -947,7 +1000,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         _debug(f"update_trace(input) failed: {exc}")
 
     _debug(f"started trace {trace_id} for {task_key}")
-    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span)
+    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span, correlation=correlation)
 
 
 def _start_child_observation(state: TraceState, *, client: Langfuse, name: str, as_type: str,
@@ -1735,6 +1788,7 @@ def on_subagent_start(*, parent_session_id: Any = None, parent_turn_id: str = ""
         if state is None:
             return
         metadata = {
+            **state.correlation,
             "child_session_id": child_session_id,
             "child_subagent_id": child_subagent_id,
             "child_role": child_role,
